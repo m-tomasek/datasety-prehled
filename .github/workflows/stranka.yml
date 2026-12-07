@@ -63,6 +63,45 @@ jobs:
         if: steps.slozeni.outputs.ok == '1'
         with:
           path: site
-      - id: nasazeni
+      # Nasazení přes API GitHub Pages s vlastním označením verze (data + číslo běhu). Akce deploy-pages označuje verzi
+      # commitem stránky, který se při změně jen dat nemění – GitHub pak „úspěšné“ nasazení neukázal (6. 12. 2026).
+      - name: Nasazení
+        id: nasazeni
         if: steps.slozeni.outputs.ok == '1'
-        uses: actions/deploy-pages@v4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          VERZE: ${{ steps.nova.outputs.data }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          art=""
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            art=$(gh api "repos/$R/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[] | select(.name == "github-pages") | .id' || true)
+            [ -n "$art" ] && break
+            echo "Balík stránky ještě není vidět, čekám ($i)…"; sleep 10
+          done
+          if [ -z "$art" ]; then echo "::error::Balík stránky se nenašel."; exit 1; fi
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+          gh api -X POST "repos/$R/pages/deployments" -F artifact_id="$art" -f pages_build_version="$VERZE" -f oidc_token="$oidc" > odpoved.json
+          echo "page_url=$(jq -r .page_url odpoved.json)" >> "$GITHUB_OUTPUT"
+          id=$(jq -r '.id // empty' odpoved.json); id=${id:-$VERZE}
+          for i in $(seq 1 60); do
+            stav=$(gh api "repos/$R/pages/deployments/$id" --jq .status || true)
+            echo "Stav nasazení: $stav"
+            case "$stav" in
+              succeed) exit 0 ;;
+              deployment_failed|deployment_content_failed|deployment_cancelled|deployment_lost|deployment_attempt_error) exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "::error::Nasazení nedoběhlo do 5 minut."; exit 1
+      # Pojistka: server musí opravdu posílat novou verzi, jinak běh selže (= e-mail) a příští běh nasadí znovu.
+      # Mezipaměť GitHub Pages drží soubory až 10 minut (i s ?t=), proto se čeká nejvýš 12 minut (veřejný repozitář, minuty se nepočítají).
+      - name: Ověření
+        if: steps.slozeni.outputs.ok == '1'
+        run: |
+          for i in $(seq 1 72); do
+            nasazeno=$(curl -s "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/verze.txt?t=$(date +%s)" || true)
+            if [ "$nasazeno" = "${{ steps.nova.outputs.data }}" ]; then echo "Stránka posílá novou verzi."; exit 0; fi
+            echo "Server zatím posílá ${nasazeno:-nic}, čekám ($i)…"; sleep 10
+          done
+          echo "::error::Stránka po nasazení pořád posílá starou verzi."; exit 1
